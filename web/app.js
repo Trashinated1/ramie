@@ -44,16 +44,47 @@ function unlockAudio() {
 document.addEventListener('touchstart', unlockAudio, { once: true });
 document.addEventListener('click', unlockAudio, { once: true });
 
+// ---------- No zoom on mobile ----------
+// The viewport meta blocks pinch/double-tap zoom where it is honored; iOS
+// Safari additionally gets pinch gestures canceled here. Inputs stay at 16px
+// via CSS so iOS never auto-zooms them on focus (especially while searching).
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+document.addEventListener("dblclick", (e) => e.preventDefault());
+
 // ---------- IndexedDB Cache ----------
 let db;
-const dbReq = indexedDB.open("wowzers_cache", 1);
+const dbReq = indexedDB.open("ramie_cache", 1);
 dbReq.onupgradeneeded = (e) => {
     db = e.target.result;
     if (!db.objectStoreNames.contains('tracks')) {
         db.createObjectStore('tracks', { keyPath: 'id' });
     }
 };
-dbReq.onsuccess = (e) => { db = e.target.result; };
+dbReq.onsuccess = (e) => { db = e.target.result; migrateOldWowzersCache(); };
+
+// One-time migration from the pre-rename database ("wowzers_cache"): cached
+// audio blobs are copied into "ramie_cache" and the old database is deleted.
+function migrateOldWowzersCache() {
+    if (!db) return;
+    const count = db.transaction("tracks").objectStore("tracks").count();
+    count.onsuccess = () => {
+        if (count.result > 0) return; // already has data — nothing to migrate
+        const oldReq = indexedDB.open("wowzers_cache");
+        oldReq.onsuccess = (e) => {
+            const oldDb = e.target.result;
+            if (!oldDb.objectStoreNames.contains('tracks')) { oldDb.close(); return; }
+            const get = oldDb.transaction("tracks").objectStore("tracks").getAll();
+            get.onsuccess = () => {
+                oldDb.close();
+                const wtx = db.transaction("tracks", "readwrite");
+                (get.result || []).forEach(rec => {
+                    if (rec && rec.id && rec.blob) wtx.objectStore("tracks").put(rec);
+                });
+                indexedDB.deleteDatabase("wowzers_cache");
+            };
+        };
+    };
+}
 
 function getCachedTrack(id) {
     return new Promise((resolve) => {
@@ -74,7 +105,17 @@ function cacheTrack(id, blob) {
 }
 
 // ---------- Local Storage Helpers ----------
-function getLocalFavs() { return JSON.parse(localStorage.getItem("wowzers_favorites") || "[]"); }
+// One-time rename: old "wowzers_*" keys move to "ramie_*" (data is kept).
+(function migrateStorageNames() {
+    ["favorites", "playlists", "history"].forEach(k => {
+        const oldKey = "wowzers_" + k, newKey = "ramie_" + k;
+        if (localStorage.getItem(oldKey) !== null) {
+            if (localStorage.getItem(newKey) === null) localStorage.setItem(newKey, localStorage.getItem(oldKey));
+            localStorage.removeItem(oldKey);
+        }
+    });
+})();
+function getLocalFavs() { return JSON.parse(localStorage.getItem("ramie_favorites") || "[]"); }
 function isLocalFav(id) { return getLocalFavs().some(t => t.id === id); }
 function toggleLocalFav(t) {
     let favs = getLocalFavs();
@@ -83,9 +124,9 @@ function toggleLocalFav(t) {
     } else {
         favs.unshift(t);
     }
-    localStorage.setItem("wowzers_favorites", JSON.stringify(favs));
+    localStorage.setItem("ramie_favorites", JSON.stringify(favs));
 }
-function getLocalPlaylists() { return JSON.parse(localStorage.getItem("wowzers_playlists") || "{}"); }
+function getLocalPlaylists() { return JSON.parse(localStorage.getItem("ramie_playlists") || "{}"); }
 function addToLocalPlaylist(name, tracks) {
     if (!Array.isArray(tracks)) tracks = [tracks];
     let pls = getLocalPlaylists();
@@ -93,16 +134,16 @@ function addToLocalPlaylist(name, tracks) {
     tracks.forEach(t => {
         if (t && t.id && !pls[name].some(x => x.id === t.id)) pls[name].push(t);
     });
-    localStorage.setItem("wowzers_playlists", JSON.stringify(pls));
+    localStorage.setItem("ramie_playlists", JSON.stringify(pls));
 }
-function getLocalHistory() { return JSON.parse(localStorage.getItem("wowzers_history") || "[]"); }
+function getLocalHistory() { return JSON.parse(localStorage.getItem("ramie_history") || "[]"); }
 function addToLocalHistory(t) {
     if (!t || !t.id) return;
     let hist = getLocalHistory();
     hist = hist.filter(x => x.id !== t.id);
     hist.unshift(t);
     if (hist.length > 100) hist = hist.slice(0, 100);
-    localStorage.setItem("wowzers_history", JSON.stringify(hist));
+    localStorage.setItem("ramie_history", JSON.stringify(hist));
 }
 
 // ---------- API ----------
@@ -124,7 +165,7 @@ document.getElementById("exportBtn").onclick = () => {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = "wowzers_backup.json"; a.click();
+    a.href = url; a.download = "ramie_backup.json"; a.click();
     URL.revokeObjectURL(url);
 };
 document.getElementById("importBtn").onclick = () => document.getElementById("importFile").click();
@@ -135,8 +176,8 @@ document.getElementById("importFile").onchange = (e) => {
     reader.onload = (event) => {
         try {
             const data = JSON.parse(event.target.result);
-            if (data.favorites) localStorage.setItem("wowzers_favorites", JSON.stringify(data.favorites));
-            if (data.playlists) localStorage.setItem("wowzers_playlists", JSON.stringify(data.playlists));
+            if (data.favorites) localStorage.setItem("ramie_favorites", JSON.stringify(data.favorites));
+            if (data.playlists) localStorage.setItem("ramie_playlists", JSON.stringify(data.playlists));
             alert("Imported successfully! Reloading...");
             location.reload();
         } catch (err) { alert("Invalid backup file."); }
@@ -470,23 +511,19 @@ bindTransport("npNextBtn", next);
 bindTransport("npPrevBtn", prev);
 
 // ---------- Downloads ----------
+// Every download opens a new tab pointed at the server's download endpoint:
+// the server assembles the file itself — audio pulled through the SDK with
+// cover art and full metadata (title, artists, album, year, track number)
+// embedded — and hands it over with a Content-Disposition attachment header,
+// so the device saves the finished, tagged file while the app stays put.
 function downloadTrack(t) {
     if (!t || !t.id) return;
-    const a = document.createElement("a");
-    a.href = "/api/download/" + encodeURIComponent(t.id);
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    window.open("/api/download/" + encodeURIComponent(t.id), "_blank", "noopener");
 }
-// downloadZip saves a batch download (album / playlist / id list) as one ZIP.
+// downloadZip saves a batch download (album / playlist / id list) as one ZIP,
+// assembled and tagged by the server, opened in a new tab like single tracks.
 function downloadZip(url) {
-    const a = document.createElement("a");
-    a.href = url;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    window.open(url, "_blank", "noopener");
 }
 
 // ---------- Gapless preloading ----------
@@ -725,10 +762,13 @@ function trackRow(t, queueContext, queueIdx) {
         <div class="info"><div class="t">${escapeHtml(t.title)}</div><div class="s">${escapeHtml(t.artist)}</div></div>
         <button class="action-btn fav-btn ${isFav ? 'active' : ''}" title="Favorite">${isFav ? '♥' : '♡'}</button>
         <button class="action-btn add-pl-btn" title="Add to Playlist">📚</button>
-        <a class="action-btn dl-btn" href="/api/download/${encodeURIComponent(t.id)}" download title="Download (MP3/FLAC)">⬇</a>
+        <button class="action-btn dl-btn" title="Download (MP3/FLAC)">⬇</button>
         <div class="dur">${fmt(t.durationMs)}</div>`;
 
-    el.querySelector(".dl-btn").addEventListener("click", (e) => e.stopPropagation());
+    el.querySelector(".dl-btn").onclick = (e) => {
+        e.stopPropagation();
+        downloadTrack(t);
+    };
         
     el.querySelector(".fav-btn").onclick = (e) => {
         e.stopPropagation();
@@ -871,7 +911,7 @@ function loadLocalPlaylists() {
     const csvSec = document.createElement("div"); csvSec.className = "section-gap";
     csvSec.innerHTML = `
         <button id="csvImportInlineBtn" class="album-play-btn zip-btn">⬆ Import TuneMyMusic CSV</button>
-        <p class="hint">Rows are imported only when track title, artist AND album names strictly match a Deezer track. Everything unmatched is listed in the report, so nothing wrong ever lands in your library.</p>
+        <p class="hint">Rows are matched against Deezer and imported even when names differ — ISRC codes are trusted first, then the best search match (great for foreign-language and romanized titles). Only rows with no Deezer result at all are listed as skipped.</p>
     `;
     c.appendChild(csvSec);
     document.getElementById("csvImportInlineBtn").onclick = () => document.getElementById("csvFile").click();
@@ -977,7 +1017,7 @@ async function importTuneMyMusicCSV(file) {
     const modal = document.getElementById("importReportModal");
     const body = document.getElementById("importReportBody");
     document.getElementById("importReportTitle").textContent = "Importing CSV…";
-    body.innerHTML = `<p class="hint">Uploading and strictly matching every row against Deezer (title + artist + album). Large libraries can take a few minutes — the page keeps working meanwhile.</p>`;
+    body.innerHTML = `<p class="hint">Uploading and matching every row against Deezer (ISRC first, then the best match — non-exact matches are imported). Large libraries can take a few minutes — the page keeps working meanwhile.</p>`;
     modal.classList.remove("hidden");
     try {
         const fd = new FormData();
@@ -1007,9 +1047,9 @@ function renderImportReport(report) {
         `<div class="report-skip"><span class="r-title">${escapeHtml(s.title || "(blank)")}</span> — ${escapeHtml(s.artist || "?")} <em>(${escapeHtml(s.album || "no album")})</em>: ${escapeHtml(s.reason)}</div>`
     ).join("");
     body.innerHTML = `
-        <p class="hint">${report.matchedRows}/${report.totalRows} rows strictly matched and imported${report.skippedTruncated ? " (skipped list truncated)" : ""}.</p>
+        <p class="hint">${report.matchedRows}/${report.totalRows} rows matched and imported${report.skippedTruncated ? " (skipped list truncated)" : ""}.</p>
         ${pls || ""}
-        ${skipped ? `<h4>Skipped — no strict match found</h4>${skipped}` : `<p class="hint">Nothing was skipped.</p>`}
+        ${skipped ? `<h4>Skipped — no Deezer result found</h4>${skipped}` : `<p class="hint">Nothing was skipped.</p>`}
         <p class="hint">Matched tracks are saved as local playlists (playable right away). Nothing is ever written to your Deezer account.</p>
     `;
 }

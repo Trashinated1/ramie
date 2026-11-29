@@ -1,5 +1,5 @@
-// Bumped cache version to v9: repeat-one uses native audio.loop (repeats when unfocused)
-const CACHE = "wowzers-v9";
+// Bumped cache version to v10: renamed to Ramie + direct CDN downloads + lenient CSV import
+const CACHE = "ramie-v2";
 const ASSETS = ["/", "/index.html", "/styles.css", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (e) => {
