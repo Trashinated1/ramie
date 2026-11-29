@@ -1,6 +1,10 @@
-# Wowzers (VIBECODED)
+# Ramie (VIBECODED)
 
-A free music streaming site that uses the OpenDeezer API.
+A free lightweight music streaming site.
+
+# Features
+
+No ads, lightweight, runs on iOS 12, mp3 Downloads (128kbps on main site, up to FLAC if self-hosted), TuneMyMusic Playlist import
 
 <img width="302" height="655" alt="IMG_6321" src="https://github.com/user-attachments/assets/e7930404-07ec-4e44-bb27-b2d98317faeb" />
 <img width="302" height="655" alt="IMG_6322" src="https://github.com/user-attachments/assets/3ea189e1-8f08-4011-acc9-d16f72985325" />
