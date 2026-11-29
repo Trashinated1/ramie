@@ -429,7 +429,7 @@ function setSleep(minutes, fade) {
 function updateUI() {
     const t = state.track;
     const coverUrl = t ? (t.cover || "/icon.svg") : "/icon.svg";
-    const title = t ? t.title : "Nothing playing";
+    const title = t ? t.title : "Nothing playing, skill issue 😭";
     const artist = t ? t.artist : "—";
     const dur = t ? fmt(t.durationMs) : "0:00";
     const playIcon = state.player === "playing" ? "⏸" : "▶";
@@ -747,7 +747,7 @@ function renderSearchList(res, sub) {
         res.artists.forEach(a => grid.appendChild(artistCard(a)));
         container.appendChild(grid);
     } else {
-        container.innerHTML = `<p class="hint">No results found.</p>`;
+        container.innerHTML = `<p class="hint">ts too advanced for ramie ✌️ (no results)</p>`;
     }
 }
 
@@ -856,7 +856,7 @@ async function loadAlbum(id) {
             <p>${escapeHtml(data.artist)}${data.year ? " • " + escapeHtml(data.year) : ""} • ${data.nbTracks || (data.tracks || []).length} tracks</p>
             <div class="playlist-actions">
                 <button class="album-play-btn">Play Album</button>
-                <button class="album-play-btn zip-btn" title="Download the album as a ZIP of tagged MP3/FLAC files">⬇ ZIP</button>
+                <button class="album-play-btn zip-btn" title="Download the album as a ZIP of tagged MP3 files">⬇ ZIP</button>
                 <button class="album-play-btn pl-btn" title="Add every track of this album to a playlist">📚 Playlist</button>
             </div>
         </div>
@@ -880,7 +880,7 @@ function loadLocalFavs() {
     const c = document.getElementById("content"); c.innerHTML = "";
     document.getElementById("contentTitle").textContent = "Local Favorites";
     if (tracks.length === 0) {
-        c.innerHTML = `<p class="hint">No favorites yet. Click the ♡ button on tracks to add them here.</p>`;
+        c.innerHTML = `<p class="hint">No favorites yet. Mane frutiger aero is so nostalgic.</p>`;
         return;
     }
     const list = document.createElement("div"); list.className = "list";
@@ -894,7 +894,7 @@ function loadLocalPlaylists() {
     document.getElementById("contentTitle").textContent = "Playlists";
     
     if (Object.keys(pls).length === 0) {
-        c.innerHTML = `<p class="hint">No local playlists yet. Click the 📚 button on tracks to create one, or import a TuneMyMusic CSV below.</p>`;
+        c.innerHTML = `<p class="hint">No playlists yet. Click the 📚 button on tracks to create one, or import a TuneMyMusic CSV below. There's no account system, so use the down and up arrows on the top bar to export and import your playlists for other devices.</p>`;
     } else {
         const grid = document.createElement("div"); grid.className = "grid";
         Object.keys(pls).forEach(name => {
@@ -911,7 +911,7 @@ function loadLocalPlaylists() {
     const csvSec = document.createElement("div"); csvSec.className = "section-gap";
     csvSec.innerHTML = `
         <button id="csvImportInlineBtn" class="album-play-btn zip-btn">⬆ Import TuneMyMusic CSV</button>
-        <p class="hint">Rows are matched against Deezer and imported even when names differ — ISRC codes are trusted first, then the best search match (great for foreign-language and romanized titles). Only rows with no Deezer result at all are listed as skipped.</p>
+        <p class="hint">We try to match songs based on your .csv that is imported from TuneMyMusic. Import your playlists from Spotify, Apple Music, etc. and export it to file as CSV to obtain your .csv file.</p>
     `;
     c.appendChild(csvSec);
     document.getElementById("csvImportInlineBtn").onclick = () => document.getElementById("csvFile").click();
@@ -1067,7 +1067,7 @@ function loadQueue() {
     document.getElementById("contentTitle").textContent = "Play Queue";
     c.innerHTML = "";
     if (!state.queue || state.queue.length === 0) {
-        c.innerHTML = `<p class="hint">Queue is empty. Play an album or click the '+' button on a track.</p>`;
+        c.innerHTML = `<p class="hint">Queue is empty. Play an album or click the '+' button on a track. Queue doesn't work on shuffle btw lol</p>`;
         return;
     }
     const list = document.createElement("div");
