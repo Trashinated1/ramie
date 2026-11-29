@@ -20,7 +20,7 @@ Set an environment variable, with the NAME_OF_VARIABLE displaying DEEZER_ARL and
 
 You should be able to use the website and playback should work! If the site is stuck on the deployment page, refresh it.  
 
-
+Discord: https://discord.gg/pTRXjrmpDU
 
 **Credits**
 
