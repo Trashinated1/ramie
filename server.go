@@ -107,6 +107,7 @@ type dzRestTrack struct {
 	Album        dzRestAlbum    `json:"album"`
 	ExplicitLyrc bool           `json:"explicit_lyrics"`
 	TrackPos     int            `json:"track_position"`
+	DiscNum      int            `json:"disk_number"`
 	ReleaseDate  string         `json:"release_date"`
 }
 
@@ -128,6 +129,20 @@ type dzRestAlbumFull struct {
 	Tracks       struct {
 		Data []dzRestTrack `json:"data"`
 	} `json:"tracks"`
+}
+
+// dzRestAlbumMeta is the slice of /album/{id} used for download tags: album
+// artist, total track count, full release date, genres and record label.
+type dzRestAlbumMeta struct {
+	Artist      dzRestArtist `json:"artist"`
+	NbTracks    int          `json:"nb_tracks"`
+	ReleaseDate string       `json:"release_date"`
+	Genres      struct {
+		Data []struct {
+			Name string `json:"name"`
+		} `json:"data"`
+	} `json:"genres"`
+	Label string `json:"label"`
 }
 
 type dzRestArtistFull struct {
@@ -228,9 +243,10 @@ func trackFromRest(r dzRestTrack) Track {
 // ---------- server ----------
 
 type Server struct {
-	addr   string
-	mu     sync.Mutex
-	client *dz.Client
+	addr       string
+	mu         sync.Mutex
+	client     *dz.Client
+	albumCache sync.Map // album id (string) -> *albumMeta, resolved download tags
 }
 
 func NewServer(addr, arl, quality string) (*Server, error) {
@@ -820,11 +836,18 @@ var errTrackNotFound = errors.New("track not found")
 
 // trackFile is a fully assembled, tagged audio download.
 type trackFile struct {
-	Data   []byte // tagged audio bytes (MP3 with ID3v2, FLAC with Vorbis+Picture)
-	Ext    string // ".mp3" or ".flac" — follows the format Deezer delivered
-	Title  string
-	Artist string
-	Album  string
+	Data        []byte // tagged audio bytes (MP3 with ID3v2, FLAC with Vorbis+Picture)
+	Ext         string // ".mp3" or ".flac" — follows the format Deezer delivered
+	Title       string
+	Artist      string
+	Album       string
+	AlbumArtist string // main credited artist of the album (TPE2 / ALBUMARTIST)
+	TrackNum    int    // position in the album
+	TrackTotal  int    // number of tracks on the album
+	DiscNum     int    // disc position in multi-disc albums (0 when absent)
+	Date        string // full release date (YYYY-MM-DD when Deezer provides it)
+	Genre       string // comma-joined album genres
+	Label       string // record label
 }
 
 // buildTrackFile assembles one downloadable track:
@@ -838,9 +861,9 @@ func (s *Server) buildTrackFile(id string) (trackFile, error) {
 	tf := trackFile{}
 
 	// 1. Metadata.
-	title, artist, album, year := "", "", "", ""
-	trackNum := 0
-	coverURL := ""
+	title, artist, album, date := "", "", "", ""
+	trackNum, discNum := 0, 0
+	coverURL, albumID := "", ""
 	if b, err := restGet("/track/" + url.PathEscape(id)); err == nil {
 		var m struct {
 			dzRestTrack
@@ -849,9 +872,11 @@ func (s *Server) buildTrackFile(id string) (trackFile, error) {
 			title = m.Title
 			artist, _ = joinArtists(m.Artist, m.Contributors)
 			album = m.Album.Title
+			albumID = m.Album.ID.String()
 			coverURL = pickCover(m.Album)
 			trackNum = m.TrackPos
-			year = yearOf(m.ReleaseDate)
+			discNum = m.DiscNum
+			date = m.ReleaseDate
 		}
 	}
 	// Fallback metadata via the SDK (primary artist only).
@@ -873,6 +898,24 @@ func (s *Server) buildTrackFile(id string) (trackFile, error) {
 		album = "Unknown Album"
 	}
 	tf.Title, tf.Artist, tf.Album = title, artist, album
+
+	// Album-level metadata (album artist, track total, full release date,
+	// genre, label) via /album/{id} — one cached REST call per album, so a
+	// whole-album ZIP resolves it once. Best-effort: a failed lookup leaves
+	// the album tags empty rather than failing the download.
+	tf.TrackNum, tf.DiscNum = trackNum, discNum
+	if albumID != "" {
+		if am := s.fetchAlbumMeta(albumID); am != nil {
+			tf.AlbumArtist = am.Artist
+			tf.TrackTotal = am.TrackTotal
+			tf.Genre = am.Genre
+			tf.Label = am.Label
+			if am.Date != "" {
+				date = am.Date // the album's release date is the canonical one
+			}
+		}
+	}
+	tf.Date = date
 
 	// 2. Audio bytes via the SDK (auth + decryption), with 128kbps fallback.
 	plan, err := s.prepareTrack(id)
@@ -908,9 +951,9 @@ func (s *Server) buildTrackFile(id string) (trackFile, error) {
 	var tagErr error
 	if isFLAC {
 		tf.Ext = ".flac"
-		final, tagErr = tagFLACBytes(audio, title, artist, album, year, trackNum, art)
+		final, tagErr = tagFLACBytes(audio, tf, art)
 	} else {
-		final, tagErr = tagMP3Bytes(audio, title, artist, album, year, trackNum, art)
+		final, tagErr = tagMP3Bytes(audio, tf, art)
 	}
 	if tagErr != nil {
 		log.Printf("download %s: tagging failed (serving raw audio): %v", id, tagErr)
@@ -918,6 +961,60 @@ func (s *Server) buildTrackFile(id string) (trackFile, error) {
 	}
 	tf.Data = final
 	return tf, nil
+}
+
+// albumMeta is the album-level detail embedded in download tags alongside the
+// track tags: album artist, total track count, full release date, genres and
+// record label, all resolved from one /album/{id} REST call.
+type albumMeta struct {
+	Artist     string
+	TrackTotal int
+	Date       string
+	Genre      string
+	Label      string
+}
+
+// fetchAlbumMeta resolves and caches the album metadata for a Deezer album
+// id. The result is remembered for the life of the process, so a ZIP download
+// performs the REST call once per album instead of once per track. Failed
+// calls are not cached, so a transient error can be retried on the next
+// track. Best-effort by design: a nil result simply means no album tags.
+func (s *Server) fetchAlbumMeta(albumID string) *albumMeta {
+	if albumID == "" {
+		return nil
+	}
+	if v, ok := s.albumCache.Load(albumID); ok {
+		if am, ok := v.(*albumMeta); ok {
+			return am
+		}
+	}
+	b, err := restGet("/album/" + url.PathEscape(albumID))
+	if err != nil {
+		log.Printf("album meta %s: %v (download continues without album tags)", albumID, err)
+		return nil
+	}
+	var raw dzRestAlbumMeta
+	if json.Unmarshal(b, &raw) != nil {
+		return nil
+	}
+	am := &albumMeta{
+		Artist:     strings.TrimSpace(raw.Artist.Name),
+		TrackTotal: raw.NbTracks,
+		Date:       raw.ReleaseDate,
+		Label:      strings.TrimSpace(raw.Label),
+	}
+	names := make([]string, 0, len(raw.Genres.Data))
+	for _, g := range raw.Genres.Data {
+		if n := strings.TrimSpace(g.Name); n != "" {
+			names = append(names, n)
+		}
+	}
+	am.Genre = strings.Join(names, ", ")
+	if am.Artist == "" && am.TrackTotal == 0 && am.Date == "" && am.Genre == "" && am.Label == "" {
+		return nil // empty album payload — nothing to tag or cache
+	}
+	s.albumCache.Store(albumID, am)
+	return am
 }
 
 // contentDisposition builds an RFC 5987 attachment header for a filename.
@@ -1097,7 +1194,7 @@ func (s *Server) handlePlaylistDownload(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "playlist has no downloadable tracks", 404)
 		return
 	}
-	s.serveZip(w, ids, title+" - Wowzers")
+	s.serveZip(w, ids, title+" - Ramie")
 }
 
 // handleZipDownload zips an arbitrary list of track ids (?ids=1,2,3), used by
@@ -1122,7 +1219,7 @@ func (s *Server) handleZipDownload(w http.ResponseWriter, r *http.Request) {
 		seen[p] = true
 		ids = append(ids, p)
 	}
-	s.serveZip(w, ids, "Wowzers Tracks")
+	s.serveZip(w, ids, "Ramie Tracks")
 }
 
 // ---------- cover proxy ----------
@@ -1343,10 +1440,11 @@ func csvArtistsCredited(csvArtist string, dt dzRestTrack) bool {
 	return true
 }
 
-// strictTrackMatch verifies that a Deezer track is EXACTLY the track the CSV
-// row describes: title and album identical after normalization (which ignores
-// capitalization, punctuation and whitespace) and every CSV artist credited.
-// An empty album cell cannot be verified and is ignored.
+// strictTrackMatch is the strict preference check used to pick the best
+// search candidate: title and album identical after normalization (which
+// ignores capitalization, punctuation and whitespace) and every CSV artist
+// credited. It no longer gates imports — non-exact matches import too —
+// but a strict hit always wins over a lenient one.
 func strictTrackMatch(row csvRow, dt dzRestTrack) (bool, string) {
 	// A truly missing title never matches; a punctuation-only one ("!!!")
 	// still can when the Deezer title normalizes the same way.
@@ -1443,48 +1541,51 @@ func parseTuneMyMusicCSV(data []byte) ([]csvRow, error) {
 	return rows, nil
 }
 
-// matchRow resolves one CSV row to a Deezer track. An ISRC hit is held to the
-// SAME strict name check; if the names differ the search index is consulted
-// before the row is reported as skipped (with the exact reason).
+// matchRow resolves one CSV row to a Deezer track — leniently by design.
+// An ISRC hit is always accepted first (identity codes are script-
+// independent, so romanized and foreign-language titles still import). The
+// search index is consulted next and a strict name match is preferred; when
+// none matches, the best search result is imported anyway (via "non-exact").
+// A row is skipped only when Deezer has no candidate at all.
 func (s *Server) matchRow(row csvRow) (dzRestTrack, string) {
-	isrcWhy := ""
 	if row.ISRC != "" {
 		if b, err := restGet("/track/isrc:" + url.PathEscape(row.ISRC)); err == nil {
 			var dt dzRestTrack
 			if json.Unmarshal(b, &dt) == nil && dt.ID.String() != "" && dt.ID.String() != "0" {
-				if ok, why := strictTrackMatch(row, dt); ok {
-					return dt, "isrc"
-				} else {
-					isrcWhy = fmt.Sprintf("ISRC %s resolves to %q but %s", row.ISRC, dt.Title, why)
-				}
+				return dt, "isrc"
 			}
 		}
 	}
-	q := url.QueryEscape(strings.TrimSpace(row.Artist + " " + row.Title))
-	if b, err := restGet("/search/track?q=" + q + "&limit=10"); err == nil {
+	if strings.TrimSpace(row.Title) == "" {
+		return dzRestTrack{}, "row has no track title to search for"
+	}
+	q := strings.TrimSpace(row.Artist + " " + row.Title)
+	if b, err := restGet("/search/track?q=" + url.QueryEscape(q) + "&limit=10"); err == nil {
 		var res struct {
 			Data []dzRestTrack `json:"data"`
 		}
-		if json.Unmarshal(b, &res) == nil {
+		if json.Unmarshal(b, &res) == nil && len(res.Data) > 0 {
 			for _, dt := range res.Data {
 				if ok, _ := strictTrackMatch(row, dt); ok {
 					return dt, "search"
 				}
 			}
+			// No strict name match — import the best hit anyway so slightly
+			// different album names, feats and foreign titles still import.
+			return res.Data[0], "non-exact"
 		}
 	}
-	if isrcWhy != "" {
-		return dzRestTrack{}, isrcWhy + "; search found no strict match either"
-	}
-	return dzRestTrack{}, "no Deezer track matched title + artist + album"
+	return dzRestTrack{}, fmt.Sprintf("no Deezer search results for %q by %q", row.Title, row.Artist)
 }
 
 // handleImportCSV implements POST /api/import/csv for TuneMyMusic exports.
-// Every row is resolved to a Deezer track ONLY when title, artist and album
-// names strictly match; unmatched rows are skipped and reported. Matched
-// tracks are returned as Track objects so the browser can mirror them into
-// LOCAL playlists for in-app playback. Nothing is ever written to the
-// Deezer account.
+// Rows are resolved to a Deezer track leniently: an ISRC hit is always
+// accepted first, then a strict name match is preferred, and when neither
+// applies the best search result is imported anyway. Only rows with no
+// Deezer result at all are skipped and reported. Matched tracks are
+// returned as Track objects so the browser can mirror them into LOCAL
+// playlists for in-app playback. Nothing is ever written to the Deezer
+// account.
 func (s *Server) handleImportCSV(w http.ResponseWriter, r *http.Request) {
 	var data []byte
 	var err error
@@ -1634,19 +1735,37 @@ func sniffImageMIME(art []byte) string {
 }
 
 // tagMP3Bytes prepends an ID3v2.4 frame block (title, all artists, album,
-// year, track number, embedded front cover) to raw MP3 audio bytes.
-func tagMP3Bytes(mp3 []byte, title, artist, album, year string, trackNum int, art []byte) ([]byte, error) {
+// album artist, track number/total, disc number, full release date, genre,
+// label, embedded front cover) to raw MP3 audio bytes.
+func tagMP3Bytes(mp3 []byte, tf trackFile, art []byte) ([]byte, error) {
 	tag := id3v2.NewEmptyTag()
 	tag.SetDefaultEncoding(id3v2.EncodingUTF8)
-	tag.SetTitle(title)
-	tag.SetArtist(artist)
-	tag.SetAlbum(album)
-	if year != "" {
-		tag.SetYear(year)
+	tag.SetTitle(tf.Title)
+	tag.SetArtist(tf.Artist)
+	tag.SetAlbum(tf.Album)
+	if tf.AlbumArtist != "" {
+		// TPE2 — the album artist, kept separate from the per-track TPE1 line.
+		tag.AddTextFrame(tag.CommonID("Band/Orchestra/Accompaniment"), id3v2.EncodingUTF8, tf.AlbumArtist)
 	}
-	if trackNum > 0 {
+	if tf.TrackNum > 0 {
 		id := tag.CommonID("Track number/Position in set")
-		tag.AddTextFrame(id, id3v2.EncodingUTF8, strconv.Itoa(trackNum))
+		tn := strconv.Itoa(tf.TrackNum)
+		if tf.TrackTotal > 0 {
+			tn += "/" + strconv.Itoa(tf.TrackTotal)
+		}
+		tag.AddTextFrame(id, id3v2.EncodingUTF8, tn)
+	}
+	if tf.DiscNum > 0 {
+		tag.AddTextFrame(tag.CommonID("Part of a set"), id3v2.EncodingUTF8, strconv.Itoa(tf.DiscNum))
+	}
+	if tf.Date != "" {
+		tag.SetYear(tf.Date) // TDRC in v2.4 — accepts the full YYYY-MM-DD
+	}
+	if tf.Genre != "" {
+		tag.SetGenre(tf.Genre)
+	}
+	if tf.Label != "" {
+		tag.AddTextFrame(tag.CommonID("Publisher"), id3v2.EncodingUTF8, tf.Label)
 	}
 	if len(art) > 0 {
 		if mime := sniffImageMIME(art); mime != "" {
@@ -1672,7 +1791,7 @@ func tagMP3Bytes(mp3 []byte, title, artist, album, year string, trackNum int, ar
 
 // tagFLACBytes rewrites the FLAC metadata blocks with vorbis comments and an
 // embedded front cover, preserving StreamInfo (which must remain first).
-func tagFLACBytes(data []byte, title, artist, album, year string, trackNum int, art []byte) ([]byte, error) {
+func tagFLACBytes(data []byte, tf trackFile, art []byte) ([]byte, error) {
 	f, err := flac.ParseBytes(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("flac parse: %w", err)
@@ -1689,15 +1808,28 @@ func tagFLACBytes(data []byte, title, artist, album, year string, trackNum int, 
 	}
 
 	cmts := flacvorbis.New()
-	cmts.Add(flacvorbis.FIELD_TITLE, title)
-	cmts.Add(flacvorbis.FIELD_ARTIST, artist)
-	cmts.Add(flacvorbis.FIELD_ALBUM, album)
-	if trackNum > 0 {
-		cmts.Add(flacvorbis.FIELD_TRACKNUMBER, strconv.Itoa(trackNum))
+	addTag := func(key, val string) {
+		if val != "" {
+			cmts.Add(key, val)
+		}
 	}
-	if year != "" {
-		cmts.Add(flacvorbis.FIELD_DATE, year)
+	addTag(flacvorbis.FIELD_TITLE, tf.Title)
+	addTag(flacvorbis.FIELD_ARTIST, tf.Artist)
+	addTag(flacvorbis.FIELD_ALBUM, tf.Album)
+	addTag("ALBUMARTIST", tf.AlbumArtist)
+	if tf.TrackNum > 0 {
+		addTag(flacvorbis.FIELD_TRACKNUMBER, strconv.Itoa(tf.TrackNum))
 	}
+	if tf.TrackTotal > 0 {
+		addTag("TRACKTOTAL", strconv.Itoa(tf.TrackTotal))
+	}
+	if tf.DiscNum > 0 {
+		addTag("DISCNUMBER", strconv.Itoa(tf.DiscNum))
+	}
+	addTag(flacvorbis.FIELD_DATE, tf.Date)
+	addTag(flacvorbis.FIELD_GENRE, tf.Genre)
+	// ORGANIZATION is the vorbis-spec field for the record label.
+	addTag(flacvorbis.FIELD_ORGANIZATION, tf.Label)
 	cm := cmts.Marshal()
 	newMeta = append(newMeta, &cm)
 
