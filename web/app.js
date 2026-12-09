@@ -7,6 +7,7 @@ let state = {
     volume: 0.8,
     repeat: "off",
     shuffle: false,
+    originalQueue: null, // natural play order, restored when shuffle turns off
     eqOn: false,
     eqPreset: "flat",
     sleepUntil: 0,
@@ -325,24 +326,6 @@ function next() {
         return;
     }
     let idx = state.queueIndex + 1;
-    if (state.shuffle && state.queue.length > 1) {
-        // Reuse the successor chosen at preload time when there is one — that
-        // is the track already sitting in the cache, so it starts gaplessly.
-        const curId = state.track ? state.track.id : null;
-        let reused = false;
-        if (curId && preloadedFor === curId && preloadedNextId) {
-            const pIdx = state.queue.findIndex(x => x && x.id === preloadedNextId);
-            if (pIdx !== -1 && pIdx !== state.queueIndex) {
-                idx = pIdx;
-                reused = true;
-            }
-        }
-        if (!reused) {
-            let randIdx;
-            do { randIdx = Math.floor(Math.random() * state.queue.length); } while (randIdx === state.queueIndex);
-            idx = randIdx;
-        }
-    }
     if (idx >= state.queue.length) {
         if (state.repeat === "all" && state.queue.length > 0) idx = 0;
         else { state.player = "stopped"; updateUI(); return; }
@@ -370,12 +353,69 @@ function playTrackNow(t, queueContext) {
         q = [t];
         idx = 0;
     }
+    state.originalQueue = q.slice(); // natural order, restored when shuffle turns off
+    if (state.shuffle && q.length > 1) {
+        // Shuffle-play: the clicked track starts now, the rest plays in
+        // random order (Apple Music style).
+        const first = q[idx];
+        const rest = q.filter((_, i) => i !== idx);
+        fisherYates(rest);
+        q = [first, ...rest];
+        idx = 0;
+    }
     state.queue = q;
     playTrackAt(idx);
 }
 
 function addToQueue(t) {
     state.queue.push(t);
+    if (state.originalQueue) state.originalQueue.push(t); // survives shuffle-off restore
+}
+
+// ---------- Shuffle (Apple Music style) ----------
+// Shuffle physically reorders the queue: the current track keeps playing in
+// place and everything after it is Fisher-Yates shuffled, so the visible
+// queue IS the play order (no hidden random jumps, no repeats before the end,
+// and prev() walks back through the same shuffled order). Turning shuffle
+// off restores the queue's natural order with the current track still playing.
+function fisherYates(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+
+function toggleShuffle() {
+    if (state.shuffle) {
+        // Restore the natural order, keeping the current track playing.
+        const curId = state.track ? state.track.id : null;
+        if (state.originalQueue && state.originalQueue.length) {
+            state.queue = state.originalQueue.slice();
+            const i = state.queue.findIndex(x => x && x.id === curId);
+            state.queueIndex = i >= 0 ? i : state.queueIndex;
+        }
+        state.shuffle = false;
+    } else {
+        state.shuffle = true;
+        // Snapshot the natural order once (playTrackNow already sets it when
+        // it loads a queue context; incremental queues snapshot here).
+        if (!state.originalQueue || !state.originalQueue.length) {
+            state.originalQueue = state.queue.slice();
+        }
+        // Shuffle everything except the currently playing track.
+        const before = state.queue.slice(0, Math.max(state.queueIndex, 0));
+        const cur = state.queue[state.queueIndex];
+        const after = state.queue.slice(state.queueIndex + 1);
+        fisherYates(after);
+        state.queue = [...before, cur, ...after].filter(Boolean);
+        // Nothing before the current track plays again unless repeat-all
+        // wraps — drop the played prefix from the play order, but keep it in
+        // originalQueue for the restore.
+        state.queue = state.queue.slice(state.queueIndex >= 0 ? state.queueIndex : 0);
+        state.queueIndex = 0;
+    }
+    updateUI();
 }
 
 // ---------- Sleep Timer ----------
@@ -429,7 +469,7 @@ function setSleep(minutes, fade) {
 function updateUI() {
     const t = state.track;
     const coverUrl = t ? (t.cover || "/icon.svg") : "/icon.svg";
-    const title = t ? t.title : "Nothing playing, skill issue 😭";
+    const title = t ? t.title : "Nothing playing";
     const artist = t ? t.artist : "—";
     const dur = t ? fmt(t.durationMs) : "0:00";
     const playIcon = state.player === "playing" ? "⏸" : "▶";
@@ -480,7 +520,7 @@ function updateUI() {
     document.getElementById("volume").value = Math.round(state.volume * 100);
 
     updateMediaSession();
-    if (currentTab === "queue") loadQueue();
+    if (!document.getElementById("queuePanel").classList.contains("hidden")) loadQueue();
 }
 
 function fmt(ms) { if (!ms || ms < 0) return "0:00"; const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
@@ -511,19 +551,28 @@ bindTransport("npNextBtn", next);
 bindTransport("npPrevBtn", prev);
 
 // ---------- Downloads ----------
-// Every download opens a new tab pointed at the server's download endpoint:
-// the server assembles the file itself — audio pulled through the SDK with
-// cover art and full metadata (title, artists, album, year, track number)
+// Downloads are triggered with an in-page anchor click: the server assembles
+// the file — audio pulled through the SDK with cover art and full metadata
 // embedded — and hands it over with a Content-Disposition attachment header,
-// so the device saves the finished, tagged file while the app stays put.
+// so the browser saves the finished, tagged file while the app stays put.
 function downloadTrack(t) {
     if (!t || !t.id) return;
-    window.open("/api/download/" + encodeURIComponent(t.id), "_blank", "noopener");
+    const a = document.createElement("a");
+    a.href = "/api/download/" + encodeURIComponent(t.id);
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 }
 // downloadZip saves a batch download (album / playlist / id list) as one ZIP,
-// assembled and tagged by the server, opened in a new tab like single tracks.
+// assembled and tagged by the server.
 function downloadZip(url) {
-    window.open(url, "_blank", "noopener");
+    const a = document.createElement("a");
+    a.href = url;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 }
 
 // ---------- Gapless preloading ----------
@@ -538,16 +587,13 @@ let preloadedNextId = null; // successor id that was fetched into the cache
 let preloadAbort = null;    // cancels the in-flight preload on track change
 const PRELOAD_WINDOW_MS = 15000;
 
-// nextTrackIdForPreload mirrors next()'s queue logic (shuffle / repeat) and
-// returns the id that will play after the current one, or null when nothing
-// follows (repeat-one, empty queue, end of queue without repeat-all).
+// nextTrackIdForPreload returns the id of the track that will play after the
+// current one — with the queue-ordered shuffle this is simply the next entry
+// of state.queue (repeat-one never preloads; repeat-all wraps to the start).
 function nextTrackIdForPreload() {
     if (state.repeat === "one") return null;
     if (!state.queue.length || state.queueIndex < 0) return null;
     let idx = state.queueIndex + 1;
-    if (state.shuffle && state.queue.length > 1) {
-        do { idx = Math.floor(Math.random() * state.queue.length); } while (idx === state.queueIndex);
-    }
     if (idx >= state.queue.length) {
         if (state.repeat === "all") idx = 0;
         else return null;
@@ -583,7 +629,7 @@ function preloadNextTrack() {
 }
 document.getElementById("npDownBtn").onclick = () => downloadTrack(state.track);
 
-document.getElementById("shuffleBtn").onclick = () => { state.shuffle = !state.shuffle; updateUI(); };
+document.getElementById("shuffleBtn").onclick = () => toggleShuffle();
 document.getElementById("repeatBtn").onclick = () => {
     if (state.repeat === "off") state.repeat = "all";
     else if (state.repeat === "all") state.repeat = "one";
@@ -591,7 +637,7 @@ document.getElementById("repeatBtn").onclick = () => {
     applyRepeatMode();
     updateUI();
 };
-document.getElementById("npShuffleBtn").onclick = () => { state.shuffle = !state.shuffle; updateUI(); };
+document.getElementById("npShuffleBtn").onclick = () => toggleShuffle();
 document.getElementById("npRepeatBtn").onclick = () => {
     if (state.repeat === "off") state.repeat = "all";
     else if (state.repeat === "all") state.repeat = "one";
@@ -681,7 +727,6 @@ function switchTab(tab) {
     if (tab === "charts") loadCharts();
     if (tab === "local_fav") loadLocalFavs();
     if (tab === "local_pl") loadLocalPlaylists();
-    if (tab === "queue") loadQueue();
     if (tab === "history") loadHistory();
 }
 
@@ -747,7 +792,7 @@ function renderSearchList(res, sub) {
         res.artists.forEach(a => grid.appendChild(artistCard(a)));
         container.appendChild(grid);
     } else {
-        container.innerHTML = `<p class="hint">ts too advanced for ramie ✌️ (no results)</p>`;
+        container.innerHTML = `<p class="hint">No results found.</p>`;
     }
 }
 
@@ -762,13 +807,10 @@ function trackRow(t, queueContext, queueIdx) {
         <div class="info"><div class="t">${escapeHtml(t.title)}</div><div class="s">${escapeHtml(t.artist)}</div></div>
         <button class="action-btn fav-btn ${isFav ? 'active' : ''}" title="Favorite">${isFav ? '♥' : '♡'}</button>
         <button class="action-btn add-pl-btn" title="Add to Playlist">📚</button>
-        <button class="action-btn dl-btn" title="Download (MP3/FLAC)">⬇</button>
+        <a class="action-btn dl-btn" href="/api/download/${encodeURIComponent(t.id)}" download title="Download (MP3/FLAC)">⬇</a>
         <div class="dur">${fmt(t.durationMs)}</div>`;
 
-    el.querySelector(".dl-btn").onclick = (e) => {
-        e.stopPropagation();
-        downloadTrack(t);
-    };
+    el.querySelector(".dl-btn").addEventListener("click", (e) => e.stopPropagation());
         
     el.querySelector(".fav-btn").onclick = (e) => {
         e.stopPropagation();
@@ -856,7 +898,7 @@ async function loadAlbum(id) {
             <p>${escapeHtml(data.artist)}${data.year ? " • " + escapeHtml(data.year) : ""} • ${data.nbTracks || (data.tracks || []).length} tracks</p>
             <div class="playlist-actions">
                 <button class="album-play-btn">Play Album</button>
-                <button class="album-play-btn zip-btn" title="Download the album as a ZIP of tagged MP3 files">⬇ ZIP</button>
+                <button class="album-play-btn zip-btn" title="Download the album as a ZIP of tagged MP3/FLAC files">⬇ ZIP</button>
                 <button class="album-play-btn pl-btn" title="Add every track of this album to a playlist">📚 Playlist</button>
             </div>
         </div>
@@ -880,7 +922,7 @@ function loadLocalFavs() {
     const c = document.getElementById("content"); c.innerHTML = "";
     document.getElementById("contentTitle").textContent = "Local Favorites";
     if (tracks.length === 0) {
-        c.innerHTML = `<p class="hint">No favorites yet. Mane frutiger aero is so nostalgic.</p>`;
+        c.innerHTML = `<p class="hint">No favorites yet. Click the ♡ button on tracks to add them here.</p>`;
         return;
     }
     const list = document.createElement("div"); list.className = "list";
@@ -894,7 +936,7 @@ function loadLocalPlaylists() {
     document.getElementById("contentTitle").textContent = "Playlists";
     
     if (Object.keys(pls).length === 0) {
-        c.innerHTML = `<p class="hint">No playlists yet. Click the 📚 button on tracks to create one, or import a TuneMyMusic CSV below. There's no account system, so use the down and up arrows on the top bar to export and import your playlists for other devices.</p>`;
+        c.innerHTML = `<p class="hint">No local playlists yet. Click the 📚 button on tracks to create one, or import a TuneMyMusic CSV below.</p>`;
     } else {
         const grid = document.createElement("div"); grid.className = "grid";
         Object.keys(pls).forEach(name => {
@@ -911,7 +953,7 @@ function loadLocalPlaylists() {
     const csvSec = document.createElement("div"); csvSec.className = "section-gap";
     csvSec.innerHTML = `
         <button id="csvImportInlineBtn" class="album-play-btn zip-btn">⬆ Import TuneMyMusic CSV</button>
-        <p class="hint">We try to match songs based on your .csv that is imported from TuneMyMusic. Import your playlists from Spotify, Apple Music, etc. and export it to file as CSV to obtain your .csv file.</p>
+        <p class="hint">Rows are matched against Deezer and imported even when names differ — ISRC codes are trusted first, then the best search match (great for foreign-language and romanized titles). Only rows with no Deezer result at all are listed as skipped.</p>
     `;
     c.appendChild(csvSec);
     document.getElementById("csvImportInlineBtn").onclick = () => document.getElementById("csvFile").click();
@@ -943,9 +985,14 @@ async function loadLocalPlaylist(name) {
     
     header.querySelector(".album-play-btn").onclick = () => playTrackNow(tracks[0], tracks);
     header.querySelector(".shuffle-btn").onclick = () => {
+        // Shuffle-play the album: playTrackNow keeps the clicked track first
+        // and randomizes the rest when shuffle is on. The global shuffle
+        // switch is not left latched on — the album simply plays shuffled.
+        const wasShuffle = state.shuffle;
         state.shuffle = true;
         playTrackNow(tracks[0], tracks);
-        setTimeout(() => { state.shuffle = false; updateUI(); }, 1000);
+        state.shuffle = wasShuffle;
+        updateUI();
     };
     header.querySelector(".zip-btn").onclick = () => {
         const ids = tracks.map(t => t.id).filter(Boolean).join(",");
@@ -1061,13 +1108,15 @@ document.getElementById("csvFile").onchange = (e) => {
     e.target.value = ""; // allow re-importing the same file
 };
 
-// ---------- Queue & History ----------
+// ---------- Queue (miniplayer panel) & History ----------
+// The queue lives in a panel opened from the miniplayer's ☰ button; it always
+// reflects the live play order (including the shuffle reordering) — click a
+// row to jump to it, ✕ to drop it from the queue.
 function loadQueue() {
-    const c = document.getElementById("content");
-    document.getElementById("contentTitle").textContent = "Play Queue";
+    const c = document.getElementById("queueBody");
     c.innerHTML = "";
     if (!state.queue || state.queue.length === 0) {
-        c.innerHTML = `<p class="hint">Queue is empty. Play an album or click the '+' button on a track. Queue doesn't work on shuffle btw lol</p>`;
+        c.innerHTML = `<p class="hint">Queue is empty. Play an album or click the '+' button on a track.</p>`;
         return;
     }
     const list = document.createElement("div");
@@ -1086,12 +1135,41 @@ function loadQueue() {
             state.queue.splice(i, 1);
             if (i < state.queueIndex) state.queueIndex--;
             loadQueue();
+            updateUI();
         };
         el.onclick = () => playTrackAt(i);
         list.appendChild(el);
     });
     c.appendChild(list);
 }
+document.getElementById("queueBtn").onclick = (e) => {
+    e.stopPropagation(); // the row click opens the now-playing screen — we want the panel instead
+    toggleOverlay("queuePanel");
+    loadQueue();
+};
+
+// ---------- Update ----------
+// Wipes the service worker and every cached response, then reloads so the
+// browser fetches the newest HTML/CSS/JS straight from the server. Favorites,
+// playlists, history (localStorage) and the offline track cache (IndexedDB)
+// are NOT touched.
+document.getElementById("updateBtn").onclick = async () => {
+    const btn = document.getElementById("updateBtn");
+    btn.disabled = true;
+    btn.textContent = "…";
+    try {
+        if ("caches" in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map(k => caches.delete(k)));
+        }
+        if (navigator.serviceWorker) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map(r => r.unregister()));
+        }
+    } catch (e) { console.error(e); }
+    btn.textContent = "✓";
+    setTimeout(() => location.reload(), 300);
+};
 
 function loadHistory() {
     const tracks = getLocalHistory();
