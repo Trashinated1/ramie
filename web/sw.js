@@ -1,5 +1,5 @@
 // Bumped cache version to v10: renamed to Ramie + direct CDN downloads + lenient CSV import
-const CACHE = "ramie-v2";
+const CACHE = "ramie-v3";
 const ASSETS = ["/", "/index.html", "/styles.css", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (e) => {
