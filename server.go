@@ -748,29 +748,170 @@ func (s *Server) handlePlaylist(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleLyrics serves a track's lyrics: synced lines when available, else
+// plain text. The SDK's gw lyrics are tried first (they need a working ARL
+// session and are often missing); when they come back empty the public
+// lrclib.net API is consulted as a fallback, so lyrics work for free
+// accounts and region-restricted tracks too. A track with no lyrics
+// anywhere answers 404, which the client renders as "No lyrics found.".
 func (s *Server) handleLyrics(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := r.PathValue("id")
+
+	// 1. Account lyrics via the SDK (gw song.getLyrics).
 	lyr, err := s.client.Lyrics(id)
-	if err != nil {
-		http.Error(w, err.Error(), 502)
+	if err != nil || lyr == nil || (!lyr.IsSynced() && strings.TrimSpace(lyr.Plain) == "") {
+		lyr = nil // nothing usable — fall through to the public fallback
+	}
+
+	// 2. Public fallback (lrclib.net) — preferred over plain-only results
+	//    because it usually carries time-synced lines.
+	if fb := lrclibLyricsForID(id); fb != nil {
+		if lyr == nil || (fb.IsSynced() && !lyr.IsSynced()) {
+			lyr = fb
+		}
+	}
+
+	if lyr == nil {
+		http.Error(w, "no lyrics found for this track", 404)
 		return
 	}
+
 	out := Lyrics{Unsynced: []string{}}
 	if lyr.IsSynced() {
 		for _, l := range lyr.Synced {
 			out.Synced = append(out.Synced, LyricLine{TimeMS: l.TimeMS, Text: l.Text})
 		}
-	} else if strings.TrimSpace(lyr.Plain) != "" {
-		// FIX: the SDK exposes unsynced lyrics as `Plain` — the old code read
-		// a nonexistent "unsynced" map key, so plain lyrics never rendered.
+	} else {
 		for _, line := range strings.Split(lyr.Plain, "\n") {
-			line = strings.TrimRight(line, "\r")
-			out.Unsynced = append(out.Unsynced, line)
+			line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+			if line != "" {
+				out.Unsynced = append(out.Unsynced, line)
+			}
 		}
 	}
+	if len(out.Synced) == 0 && len(out.Unsynced) == 0 {
+		http.Error(w, "no lyrics found for this track", 404)
+		return
+	}
 	writeJSON(w, out)
+}
+
+// ---------- lyrics fallback (lrclib.net) ----------
+
+// lrclibBase is the public lyrics API used when the account lyrics come back
+// empty. A variable so tests can point it at a stub server.
+var lrclibBase = "https://lrclib.net"
+
+// lrclibLyricsForID resolves the track's metadata via the public REST API and
+// looks its lyrics up on lrclib.net. nil when either step has no match.
+func lrclibLyricsForID(id string) *dz.Lyrics {
+	b, err := restGet("/track/" + url.PathEscape(id))
+	if err != nil {
+		return nil
+	}
+	var m struct {
+		dzRestTrack
+	}
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return lrclibLyrics(m.dzRestTrack)
+}
+
+// lrclibLyrics queries lrclib.net /api/get with the track's artist, title,
+// album and duration, then a looser artist+title-only query if the strict one
+// misses. Returns synced LRC lines when the service has them, else plain text.
+func lrclibLyrics(track dzRestTrack) *dz.Lyrics {
+	title := strings.TrimSpace(track.Title)
+	artist := strings.TrimSpace(track.Artist.Name)
+	if title == "" || artist == "" {
+		return nil
+	}
+	album := strings.TrimSpace(track.Album.Title)
+	dur := int64(0)
+	if d, derr := track.Duration.Int64(); derr == nil {
+		dur = d
+	}
+	lyr := lrclibRequest(fmt.Sprintf("%s/api/get?artist_name=%s&track_name=%s&album_name=%s&duration=%d",
+		lrclibBase, url.QueryEscape(artist), url.QueryEscape(title), url.QueryEscape(album), dur))
+	if lyr == nil && album != "" {
+		// Strict album+duration match missed — retry artist+title only.
+		lyr = lrclibRequest(fmt.Sprintf("%s/api/get?artist_name=%s&track_name=%s",
+			lrclibBase, url.QueryEscape(artist), url.QueryEscape(title)))
+	}
+	return lyr
+}
+
+// lrclibRequest performs one lrclib.net lookup and parses the response into
+// Lyrics. nil on any network/parse failure or when the document is empty.
+func lrclibRequest(reqURL string) *dz.Lyrics {
+	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "Ramie/1.0 (lyrics fallback)")
+	resp, err := dzHTTP.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var r struct {
+		SyncedLyrics string `json:"syncedLyrics"`
+		PlainLyrics  string `json:"plainLyrics"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&r) != nil {
+		return nil
+	}
+	out := &dz.Lyrics{Plain: strings.TrimSpace(r.PlainLyrics)}
+	if strings.TrimSpace(r.SyncedLyrics) != "" {
+		out.Synced = parseLRC(r.SyncedLyrics)
+	}
+	if len(out.Synced) == 0 && out.Plain == "" {
+		return nil
+	}
+	return out
+}
+
+// lrcTimestamp matches one "[mm:ss]" / "[mm:ss.xx]" LRC timestamp.
+var lrcTimestamp = regexp.MustCompile(`\[(\d+):(\d+(?:\.\d+)?)\]`)
+
+// parseLRC converts an LRC document into timed lyric lines. Lines can carry
+// several timestamps (repeated choruses) — one entry per timestamp is
+// emitted, everything is sorted by start time, and blank timing-only
+// separator lines are dropped.
+func parseLRC(doc string) []dz.LyricLine {
+	type raw struct {
+		ms   int64
+		text string
+	}
+	var lines []raw
+	for _, l := range strings.Split(doc, "\n") {
+		l = strings.TrimRight(l, "\r")
+		matches := lrcTimestamp.FindAllStringSubmatch(l, -1)
+		if matches == nil {
+			continue
+		}
+		text := strings.TrimSpace(lrcTimestamp.ReplaceAllString(l, ""))
+		for _, m := range matches {
+			min, _ := strconv.ParseInt(m[1], 10, 64)
+			sec, _ := strconv.ParseFloat(m[2], 64)
+			lines = append(lines, raw{ms: min*60000 + int64(sec*1000), text: text})
+		}
+	}
+	sort.Slice(lines, func(i, j int) bool { return lines[i].ms < lines[j].ms })
+	out := make([]dz.LyricLine, 0, len(lines))
+	for _, l := range lines {
+		if l.text == "" {
+			continue
+		}
+		out = append(out, dz.LyricLine{TimeMS: l.ms, Text: l.text})
+	}
+	return out
 }
 
 // ---------- handlers: stream + download ----------
